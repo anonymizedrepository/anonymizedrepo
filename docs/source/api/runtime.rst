@@ -1,0 +1,204 @@
+Runtime Module
+==============
+
+The ``Runtime`` manages a thread pool for executing coroutines and Python
+callables. It wraps the C++ ``Executor`` and ``Watchdog`` without
+Pipeline/DAG overhead.
+
+Runtime Class
+-------------
+
+.. autoclass:: clarion.utils.Runtime(threads: int = 0, io_threads: int = 0)
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :special-members: __enter__, __exit__
+
+The ``threads`` argument sizes the compute pool; ``io_threads`` sizes a
+separate pool dedicated to blocking I/O tasks. Both default to ``0``,
+which lets the runtime auto-size based on the host.
+
+TaskHandle Class
+----------------
+
+.. autoclass:: clarion.utils.TaskHandle
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+Module-level Functions
+----------------------
+
+.. autofunction:: clarion.utils.get_default_runtime
+
+.. autofunction:: clarion.utils.set_default_runtime
+
+Submitting Tasks
+----------------
+
+``submit()`` is always async -- it returns a ``TaskHandle`` immediately.
+Use ``.get()`` to block and retrieve the result, or ``.wait()`` to block
+without a return value.
+
+.. code-block:: python
+
+   import clarion.utils as dft
+
+   rt = dft.Runtime(threads=8, io_threads=4)
+
+   # Submit a Python callable
+   h = rt.submit(lambda x, y: x + y, 3, 4, name="add")
+   result = h.get()  # blocks, returns 7
+
+   # Fire multiple tasks
+   handles = [rt.submit(process, f, name=f"proc-{f}") for f in files]
+   rt.wait_all()  # blocks until all complete
+
+   # Check results
+   for h in handles:
+       print(h.name, h.get())
+
+Name Auto-derivation
+~~~~~~~~~~~~~~~~~~~~
+
+When ``name`` is not provided, it is derived from the callable:
+
+.. code-block:: python
+
+   def my_function(): ...
+   rt.submit(my_function)           # name = "my_function"
+
+   class Pipeline:
+       def run(self): ...
+   p = Pipeline()
+   rt.submit(p.run)                 # name = "Pipeline.run"
+
+   rt.submit(lambda: None)          # name = "<lambda>"
+
+   # Explicit override
+   rt.submit(my_function, name="custom-name")
+
+Composing Tasks
+~~~~~~~~~~~~~~~
+
+Tasks can be composed by passing resolved values or handles:
+
+.. code-block:: python
+
+   # Pattern 1: resolve value, pass to next task
+   def compose(filename):
+       h1 = rt.submit(index, filename)
+       result = h1.get()                    # blocks for index result
+       h2 = rt.submit(process, result)      # uses resolved value
+       return h2.get()
+
+   h = rt.submit(compose, "trace.pfw.gz", name="compose")
+   print(h.get())
+
+   # Pattern 2: pass handle directly (utility unwraps internally)
+   def compose(filename):
+       h1 = rt.submit(index, filename)
+       h2 = rt.submit(process, h1)          # process calls h1.get()
+       return h2.get()
+
+Error Handling
+--------------
+
+Per-task errors are propagated via ``.get()`` and ``.wait()``:
+
+.. code-block:: python
+
+   h = rt.submit(failing_function, name="fail")
+   try:
+       h.get()
+   except ValueError as e:
+       print(f"Task failed: {e}")
+
+Batch error handling with ``wait_all()``:
+
+.. code-block:: python
+
+   # Default: wait_all() does NOT raise on errors
+   rt.submit(failing_function, name="fail")
+   rt.wait_all()
+
+   # Check failures
+   for h in rt.get_failed():
+       print(f"{h.name} failed: {h.exception}")
+
+   # Strict mode: raise after all tasks complete
+   rt.wait_all(raise_on_error=True)  # RuntimeError: 1 task(s) failed: ...
+
+``wait_all(raise_on_error=True)`` raises a summary ``RuntimeError``, but each
+individual failure (``h.exception``, and what ``.get()`` re-raises) is the
+task's original typed exception - ``DFTUtilsError`` or a subclass such as
+``DFTUtilsIOError``. See the error-handling section of :doc:`../quickstart`.
+
+Error callbacks for async notification:
+
+.. code-block:: python
+
+   rt.set_error_callback(lambda h, e: print(f"FAILED {h.name}: {e}"))
+   rt.submit(failing_function, name="monitored")
+   rt.wait_all()
+
+Progress Tracking
+-----------------
+
+``get_progress()`` returns a dict with:
+
+.. code-block:: python
+
+   {
+       "total": 10,
+       "completed": 8,
+       "running": 2,
+       "queued": 0,
+       "failed": 0,
+       "workers": [
+           {"id": 0, "idle": False, "task": "iter_lines", "queue_depth": 0},
+           {"id": 1, "idle": True, "task": "", "queue_depth": 0},
+       ],
+       "tasks": [
+           {"name": "iter_lines", "state": "completed",
+            "execution_duration_ms": 12.3, "queued_duration_ms": 0.1,
+            "progress_pct": 100.0, ...},
+       ],
+       "errors": [],
+   }
+
+Dask Integration
+----------------
+
+For ``dask.distributed``, use ``ClarIOnUtilsDaskWorkerPlugin`` to create
+a per-worker Runtime:
+
+.. code-block:: python
+
+   from dask.distributed import Client
+   from clarion.utils.dask import ClarIOnUtilsDaskWorkerPlugin
+
+   client = Client("scheduler:8786")
+   client.register_plugin(ClarIOnUtilsDaskWorkerPlugin(threads=48))
+
+Dask is an optional dependency -- the plugin module is only importable
+when ``dask.distributed`` is installed.
+
+Logging
+-------
+
+Control the native C++ logger from Python. These are process-global.
+
+.. code-block:: python
+
+   from clarion.utils import set_log_level, get_log_level, set_log_color
+
+   set_log_level("debug")   # trace | debug | info | warn | error | off
+   set_log_color("never")   # auto | always | never
+   level = get_log_level()  # current level as a string
+
+.. autofunction:: clarion.utils.set_log_level
+
+.. autofunction:: clarion.utils.get_log_level
+
+.. autofunction:: clarion.utils.set_log_color

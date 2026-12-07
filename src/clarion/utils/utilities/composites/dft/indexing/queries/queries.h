@@ -1,0 +1,38 @@
+#ifndef CLARION_UTILS_UTILITIES_COMPOSITES_DFT_INDEXING_QUERIES_H
+#define CLARION_UTILS_UTILITIES_COMPOSITES_DFT_INDEXING_QUERIES_H
+
+#include <clarion/utils/utilities/composites/dft/indexing/chunk_dimension_stats.h>
+#include <clarion/utils/utilities/composites/dft/indexing/chunk_statistics.h>
+
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace clarion::utils::utilities::composites::dft::indexing::queries {
+
+struct ChunkBloomResult {
+    std::uint64_t checkpoint_idx;
+    std::vector<unsigned char> bloom_data;
+    std::uint64_t num_entries;
+};
+
+struct FileBloomResult {
+    std::vector<unsigned char> bloom_data;
+    std::uint64_t num_entries;
+};
+
+struct ChunkStatisticsResult {
+    std::uint64_t checkpoint_idx;
+    ChunkStatistics stats;
+};
+
+struct TimeBounds {
+    std::uint64_t min_timestamp_us = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t max_timestamp_us = 0;
+    bool valid = false;
+};
+
+}  // namespace clarion::utils::utilities::composites::dft::indexing::queries
+
+#endif  // CLARION_UTILS_UTILITIES_COMPOSITES_DFT_INDEXING_QUERIES_H

@@ -1,0 +1,153 @@
+[project]
+name = "clarion-utils"
+dynamic = ["version"]
+description = "Python binding for clarion-utils"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [
+  { name = "Anonymous" },
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.8",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: C++",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=6.0",
+  "ruff",
+  "pyarrow>=14.0",
+  "dask[bag,dataframe,distributed]>=2024.1.0; python_version >= '3.9'",
+  "dask_jobqueue~=0.8.0; python_version >= '3.9'",
+]
+
+[build-system]
+requires = ["scikit-build-core >=0.10"]
+build-backend = "scikit_build_core.build"
+
+[tool.uv]
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "CMakeLists.txt" },
+  { file = "CMakePresets.json" },
+  { file = "cmake/**/*.cmake" },
+  { file = "cmake/modules/**/*.cmake" },
+  { file = "include/**/*.h" },
+  { file = "src/**/*.h" },
+  { file = "src/**/*.cpp" },
+  { file = "python/**/*.py" },
+  { file = "python/**/*.pyi" },
+]
+
+[tool.scikit-build]
+metadata.version.provider = "scikit_build_core.metadata.setuptools_scm"
+minimum-version = "build-system.requires"
+
+# Setuptools-style build caching in a local directory
+build-dir = "build/{wheel_tag}"
+
+# Package discovery
+wheel.packages = ["python/clarion"]
+
+wheel.exclude = [
+  "clarion/include/**",
+  "clarion/lib/cmake/**",
+  "clarion/lib/pkgconfig/**",
+  "clarion/lib/*.a",
+  "share/**",
+]
+sdist.include = [
+  "python/clarion/utils/_version.py",
+  "python/clarion/utils/py.typed",
+  "cmake/tests",
+]
+sdist.exclude = [
+  "tests/**",
+  "*.DS_Store",
+  "*.sh",
+  "*.gz",
+  "*.tar.gz",
+  ".github",
+  ".gitignore",
+  "*.nix",
+  ".envrc",
+  "Makefile",
+  "MANIFEST.in",
+  "*test*",
+  "temp*",
+  ".clang-*",
+  "*.lock",
+  "*.venv*",
+  "*venv*",
+  "*.env",
+  "*.egg-info",
+  "DEVELOPERS_GUIDE.md",
+  "DOCUMENTATION_SETUP.md",
+  "docs",
+  "Doxygen",
+  ".readthedocs.yaml",
+]
+
+cmake.build-type = "Release"
+cmake.args = [
+  "-DCLARION_UTILS_BUILD_PYTHON=ON",
+  "-DCLARION_UTILS_BUILD_SHARED=ON",
+  "-DCLARION_UTILS_BUILD_STATIC=OFF",
+  "-DCLARION_UTILS_BUILD_BINARIES=ON",
+]
+
+[tool.cibuildwheel]
+build-verbosity = 1
+before-test = [
+  "pip install tomli",
+  "python -c 'import tomli, subprocess, sys; subprocess.check_call([sys.executable, \"-m\", \"pip\", \"install\"] + tomli.load(open(\"pyproject.toml\", \"rb\"))[\"project\"][\"optional-dependencies\"][\"dev\"])'",
+]
+test-command = "pytest {project}/tests"
+test-requires = "pytest"
+
+# @note: enable this if you are using nix, see issue https://github.com/matthew-brett/delocate/issues/247
+# [tool.cibuildwheel.macos]
+# dependency-versions = { packages = ["delocate==0.12.0"] }
+
+[tool.cibuildwheel.macos.environment]
+MACOSX_DEPLOYMENT_TARGET = "11.3"
+
+[tool.ruff]
+target-version = "py38"
+line-length = 100
+src = ["python", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[[tool.ty.overrides]]
+include = [
+  "python/clarion/utils/arrow.py",
+  "python/clarion/utils/dask.py",
+  "python/clarion/utils/dfanalyzer.py",
+  "python/clarion/utils/trace_reader.py",
+]
+
+[tool.ty.overrides.rules]
+unresolved-import = "ignore"
+unresolved-attribute = "ignore"
+unused-ignore-comment = "ignore"
+
+[tool.setuptools_scm]
+version_scheme = "post-release"
+local_scheme = "no-local-version"
+version_file = "python/clarion/utils/_version.py"
+fallback_version = "0.0.0"

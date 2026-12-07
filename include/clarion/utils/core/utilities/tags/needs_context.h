@@ -1,0 +1,24 @@
+#ifndef CLARION_UTILS_CORE_UTILITIES_TAGS_NEEDS_CONTEXT_H
+#define CLARION_UTILS_CORE_UTILITIES_TAGS_NEEDS_CONTEXT_H
+
+namespace clarion::utils::utilities::tags {
+
+/**
+ * @brief Marker tag indicating that a utility needs CoroScope for dynamic
+ * task emission.
+ *
+ * Usage:
+ * @code
+ * class MyUtility : public Utility<Input, Output, tags::NeedsContext> {
+ *     Output process(const Input& input, CoroScope& ctx) override {
+ *         // Can use ctx.emit() here for dynamic task emission
+ *         return result;
+ *     }
+ * };
+ * @endcode
+ */
+struct NeedsContext {};
+
+}  // namespace clarion::utils::utilities::tags
+
+#endif  // CLARION_UTILS_CORE_UTILITIES_TAGS_NEEDS_CONTEXT_H

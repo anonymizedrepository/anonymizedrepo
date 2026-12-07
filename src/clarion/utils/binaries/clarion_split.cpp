@@ -1,0 +1,453 @@
+#include <clarion/utils/core/common/config.h>
+#include <clarion/utils/core/pipeline/pipeline.h>
+#include <clarion/utils/core/rocksdb/db_manager.h>
+#include <clarion/utils/core/task_graph/task_graph.h>
+#include <clarion/utils/core/tasks/coro_scope.h>
+#include <clarion/utils/core/tasks/task.h>
+#include <clarion/utils/core/utilities/utility_adapter.h>
+#include <clarion/utils/utilities/composites/composites.h>
+#include <clarion/utils/utilities/composites/dft/chunk_extractor_utility.h>
+#include <clarion/utils/utilities/fileio/types/types.h>
+#include <clarion/utils/utilities/indexer/index_builder_utility.h>
+#include <clarion/utils/utilities/indexer/internal/indexer.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cinttypes>
+
+#include "common_cli.h"
+
+using namespace clarion::utils;
+using namespace clarion::utils::task_graph;
+using Metadata = utilities::composites::dft::MetadataCollectorUtilityOutput;
+using ChunkManifest =
+    utilities::composites::dft::internal::ClarIOnChunkManifest;
+using ExtractInput = utilities::composites::dft::ChunkExtractorUtilityInput;
+using ExtractResult = utilities::composites::dft::ChunkExtractorUtilityOutput;
+
+class SplitArgParse : public cli::ArgParse {
+   public:
+    cli::DirectoryArgs directory;
+    cli::PipelineArgs pipeline;
+    cli::IndexingArgs indexing;
+    cli::WatchdogArgs watchdog;
+
+    std::string app_name = "app";
+    std::string output_dir = "./split";
+    int chunk_size_mb = 4;
+    bool compress = true;
+    bool verify = false;
+
+    explicit SplitArgParse(argparse::ArgumentParser& p) : ArgParse(p) {
+        indexing.force_help =
+            "Override existing files and force index recreation";
+        schema(directory, pipeline, indexing, watchdog);
+    }
+
+   protected:
+    void register_args() override {
+        parser()
+            .add_argument("-n", "--app-name")
+            .help("Application name for output files")
+            .default_value<std::string>("app");
+
+        parser()
+            .add_argument("-o", "--output")
+            .help("Output directory for split files")
+            .default_value<std::string>("./split");
+
+        parser()
+            .add_argument("-s", "--chunk-size")
+            .help("Chunk size in MB")
+            .scan<'d', int>()
+            .default_value(4);
+
+        parser()
+            .add_argument("-c", "--compress")
+            .help("Compress output files with gzip")
+            .flag()
+            .default_value(true);
+
+        parser()
+            .add_argument("--verify")
+            .help("Verify output chunks match input by comparing event IDs")
+            .flag();
+    }
+
+    void post_parse() override {
+        app_name = parser().get<std::string>("--app-name");
+        output_dir = parser().get<std::string>("--output");
+        chunk_size_mb = parser().get<int>("--chunk-size");
+        compress = parser().get<bool>("--compress");
+        verify = parser().get<bool>("--verify");
+    }
+};
+
+static coro::CoroTask<int> run_split(const SplitArgParse* cli) {
+    const auto log_dir = fs::absolute(cli->directory.value).string();
+    const auto output_dir = fs::absolute(cli->output_dir).string();
+    const auto& app_name = cli->app_name;
+    const auto chunk_size_mb = cli->chunk_size_mb;
+    const auto force = cli->indexing.force;
+    const auto compress = cli->compress;
+    const auto verify = cli->verify;
+    const auto checkpoint_size = cli->indexing.checkpoint_size;
+    const auto executor_threads = cli->pipeline.executor_threads;
+    auto index_dir = cli->indexing.index_dir;
+
+    std::string temp_index_dir;
+    if (index_dir.empty()) {
+        temp_index_dir = fs::temp_directory_path() /
+                         ("clarion_idx_" + std::to_string(std::time(nullptr)) +
+                          "_" + std::to_string(getpid()));
+        fs::create_directories(temp_index_dir);
+        index_dir = temp_index_dir;
+        CLARION_UTILS_LOG_INFO("Created temporary index directory: %s",
+                                index_dir.c_str());
+    }
+
+    std::printf("==========================================\n");
+    std::printf("ClarIOn Split (Explicit Pipeline)\n");
+    std::printf("==========================================\n");
+    std::printf("Arguments:\n");
+    std::printf("  App name: %s\n", app_name.c_str());
+    std::printf("  Override: %s\n", force ? "true" : "false");
+    std::printf("  Compress: %s\n", compress ? "true" : "false");
+    std::printf("  Data dir: %s\n", log_dir.c_str());
+    std::printf("  Output dir: %s\n", output_dir.c_str());
+    std::printf("  Chunk size: %d MB\n", chunk_size_mb);
+    std::printf("  Executor threads: %zu\n", executor_threads);
+    std::printf("==========================================\n\n");
+
+    if (!fs::exists(output_dir)) {
+        fs::create_directories(output_dir);
+    }
+
+    auto pipeline_config = cli::build_pipeline_config(
+        "ClarIOn Split", cli->pipeline, cli->watchdog);
+    Pipeline pipeline(pipeline_config);
+
+    auto start_time = std::chrono::high_resolution_clock::now();
+
+    // Phase 1: Discover input files
+    CLARION_UTILS_LOG_INFO("%s", "Discovering input files...");
+
+    std::vector<std::string> input_files;
+    for (const auto& entry : fs::directory_iterator(log_dir)) {
+        if (entry.is_regular_file()) {
+            std::string path = entry.path().string();
+            if (path.ends_with(".pfw.gz") || path.ends_with(".pfw")) {
+                input_files.push_back(path);
+            }
+        }
+    }
+
+    if (input_files.empty()) {
+        CLARION_UTILS_LOG_ERROR("No .pfw or .pfw.gz files found in %s",
+                                 log_dir.c_str());
+        co_return 1;
+    }
+
+    CLARION_UTILS_LOG_INFO("Found %zu input files", input_files.size());
+
+    if (force) {
+        const std::string shared_index_path =
+            utilities::composites::dft::internal::determine_index_path(
+                input_files.front(), index_dir);
+        if (fs::exists(shared_index_path)) {
+            CLARION_UTILS_LOG_INFO("Clearing shared index store: %s",
+                                    shared_index_path.c_str());
+            fs::remove_all(shared_index_path);
+        }
+    }
+
+    // Phase 2: Build TaskGraph for file processing
+    auto graph = TaskGraph::builder(
+        {.name = "ClarIOnSplit", .max_concurrency = executor_threads});
+
+    CLARION_UTILS_LOG_INFO("%s", "Creating batch index task...");
+
+    auto* input_files_ptr = &input_files;
+    auto batch_index_task = make_task(
+        [input_files_ptr, checkpoint_size, index_dir,
+         executor_threads](CoroScope& ctx) -> coro::CoroTask<void> {
+            auto index_path =
+                utilities::composites::dft::internal::determine_index_path(
+                    input_files_ptr->front(), index_dir);
+            clarion::utils::rocksdb::RocksDBManager::instance().reset(
+                index_path);
+
+            auto batch_config =
+                std::make_shared<utilities::indexer::IndexBuildBatchConfig>();
+            batch_config->file_paths = *input_files_ptr;
+            batch_config->index_dir = index_dir;
+            batch_config->checkpoint_size = checkpoint_size;
+            batch_config->parallelism = executor_threads;
+            batch_config->use_batch_write = true;
+            batch_config->rebuild_root_summaries = true;
+
+            auto result =
+                co_await utilities::indexer::IndexBatchBuilderUtility::process(
+                    &ctx, std::move(batch_config));
+            for (const auto& r : result.results) {
+                if (!r.success && !r.error_message.empty()) {
+                    CLARION_UTILS_LOG_ERROR("Auto-indexing failed for %s: %s",
+                                             r.file_path.c_str(),
+                                             r.error_message.c_str());
+                }
+            }
+        },
+        "BatchIndex");
+    graph.add(batch_index_task);
+
+    CLARION_UTILS_LOG_INFO("%s", "Creating file processing tasks...");
+
+    auto file_metadata = graph.parallel<Metadata>(
+        input_files.size(),
+        [input_files_ptr, checkpoint_size, index_dir, verify](
+            CoroScope&, std::size_t idx) -> coro::CoroTask<Metadata> {
+            const auto& file_path = (*input_files_ptr)[idx];
+
+            std::string index_path =
+                utilities::composites::dft::internal::determine_index_path(
+                    file_path, index_dir);
+
+            auto meta_input =
+                utilities::composites::dft::MetadataCollectorUtilityInput::
+                    from_file(file_path)
+                        .with_checkpoint_size(checkpoint_size)
+                        .with_force_rebuild(false)
+                        .with_index(index_path)
+                        .with_compute_hash(verify);
+
+            co_return co_await utilities::composites::dft::
+                MetadataCollectorUtility{}
+                    .process(meta_input);
+        },
+        {.name = "ProcessFile"});
+
+    for (const auto& meta_task : file_metadata.tasks()) {
+        meta_task->depends_on(batch_index_task);
+    }
+
+    CLARION_UTILS_LOG_INFO("%s", "Creating chunk mapping task...");
+
+    auto manifests_group = graph.reduce<std::vector<ChunkManifest>>(
+        file_metadata, split_every{input_files.size()},
+        [chunk_size_mb](CoroScope&, std::vector<Metadata> all_metadata)
+            -> coro::CoroTask<std::vector<ChunkManifest>> {
+            CLARION_UTILS_LOG_INFO("Creating chunk mappings from %zu files...",
+                                    all_metadata.size());
+
+            utilities::composites::dft::ChunkManifestMapperUtility mapper;
+            auto mapper_input =
+                utilities::composites::dft::ChunkManifestMapperUtilityInput::
+                    from_metadata(all_metadata)
+                        .with_target_size(static_cast<double>(chunk_size_mb));
+
+            auto manifests = co_await mapper.process(mapper_input);
+            CLARION_UTILS_LOG_INFO("Created %zu chunks", manifests.size());
+            co_return manifests;
+        },
+        {.name = "CreateManifests"});
+
+    CLARION_UTILS_LOG_INFO("%s", "Creating extraction task...");
+
+    using ExtractChunksOutput = std::vector<ExtractResult>;
+
+    auto* app_name_ptr = &app_name;
+    auto* output_dir_ptr = &output_dir;
+
+    auto task_extract_chunks = make_task(
+        [app_name_ptr, output_dir_ptr, compress, verify, executor_threads](
+            CoroScope& scope, std::vector<ChunkManifest> manifests)
+            -> coro::CoroTask<ExtractChunksOutput> {
+            CLARION_UTILS_LOG_INFO("Extracting %zu chunks in parallel...",
+                                    manifests.size());
+
+            auto permits = coro::make_channel<bool>(executor_threads * 2);
+            for (std::size_t i = 0; i < executor_threads * 2; ++i) {
+                permits->try_send(true);
+            }
+
+            std::vector<coro::SpawnFuture<ExtractResult>> futures;
+            futures.reserve(manifests.size());
+
+            for (std::size_t i = 0; i < manifests.size(); ++i) {
+                auto input = ExtractInput::from_manifest(
+                                 static_cast<int>(i + 1), manifests[i])
+                                 .with_output_dir(*output_dir_ptr)
+                                 .with_app_name(*app_name_ptr)
+                                 .with_compression(compress)
+                                 .with_compute_hash(verify);
+
+                futures.push_back(scope.spawn(
+                    [input = std::move(input),
+                     permits](CoroScope& s) -> coro::CoroTask<ExtractResult> {
+                        co_await s.receive(permits);
+                        try {
+                            utilities::composites::dft::ChunkExtractorUtility
+                                extractor;
+                            auto result = co_await extractor.process(input);
+                            permits->try_send(true);
+                            co_return result;
+                        } catch (...) {
+                            permits->try_send(true);
+                            throw;
+                        }
+                    }));
+            }
+
+            ExtractChunksOutput results;
+            results.reserve(futures.size());
+            for (auto& future : futures) {
+                results.push_back(co_await future);
+            }
+
+            std::sort(results.begin(), results.end(),
+                      [](const ExtractResult& a, const ExtractResult& b) {
+                          return a.chunk_index < b.chunk_index;
+                      });
+
+            co_return results;
+        },
+        "ExtractChunks");
+
+    task_extract_chunks->depends_on(manifests_group.task());
+    graph.add(task_extract_chunks);
+
+    // Phase 3: Optional verification
+    std::shared_ptr<Task> final_task = task_extract_chunks;
+    std::shared_ptr<Task> task_verify_chunks = nullptr;
+
+    if (verify) {
+        CLARION_UTILS_LOG_INFO("%s", "Configuring verification...");
+
+        struct VerifyInput {
+            ExtractChunksOutput chunks;
+            std::vector<Metadata> all_metadata;
+        };
+
+        task_verify_chunks = make_task(
+            [](CoroScope&, const VerifyInput& input)
+                -> coro::CoroTask<
+                    utilities::composites::ChunkVerificationUtilityOutput> {
+                std::size_t output_hash = 0;
+                for (const auto& chunk : input.chunks) {
+                    output_hash += chunk.event_hash;
+                }
+
+                std::size_t input_hash = 0;
+                for (const auto& meta : input.all_metadata) {
+                    if (!meta.success) continue;
+                    input_hash += meta.event_hash;
+                }
+
+                co_return utilities::composites::
+                    ChunkVerificationUtilityOutput::success(
+                        static_cast<std::uint64_t>(input_hash),
+                        static_cast<std::uint64_t>(output_hash));
+            },
+            "VerifyChunks");
+
+        task_verify_chunks->depends_on(task_extract_chunks);
+        for (const auto& meta_task : file_metadata.tasks()) {
+            task_verify_chunks->depends_on(meta_task);
+        }
+
+        task_verify_chunks->with_combiner(
+            [](const std::vector<std::any>& inputs) -> std::any {
+                auto chunks = std::any_cast<ExtractChunksOutput>(inputs[0]);
+
+                std::vector<Metadata> all_metadata;
+                all_metadata.reserve(inputs.size() - 1);
+                for (std::size_t i = 1; i < inputs.size(); ++i) {
+                    all_metadata.push_back(std::any_cast<Metadata>(inputs[i]));
+                }
+
+                VerifyInput vi{std::move(chunks), std::move(all_metadata)};
+                return std::make_any<VerifyInput>(std::move(vi));
+            });
+
+        graph.add(task_verify_chunks);
+        final_task = task_verify_chunks;
+    }
+
+    // Phase 4: Execute Pipeline
+    CLARION_UTILS_LOG_INFO("%s", "Executing pipeline...");
+
+    pipeline.set_source(batch_index_task);
+    pipeline.set_destination(final_task);
+    pipeline.execute();
+
+    auto end_time = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> duration = end_time - start_time;
+
+    std::printf("\n");
+    std::printf("==========================================\n");
+    std::printf("Split Results\n");
+    std::printf("==========================================\n");
+    std::printf("  Execution time: %.2f seconds\n", duration.count() / 1000.0);
+    std::printf("  Input: %zu files\n", input_files.size());
+
+    int exit_code = 0;
+
+    if (verify && task_verify_chunks) {
+        auto verify_result =
+            task_verify_chunks
+                ->get<utilities::composites::ChunkVerificationUtilityOutput>();
+
+        if (verify_result.input_hash == verify_result.output_hash) {
+            std::printf(
+                "  Verification: PASSED - all events present in output\n");
+        } else {
+            std::printf("  Verification: FAILED - event mismatch detected\n");
+            exit_code = 1;
+        }
+        std::printf("    Input hash:  0x%016" PRIx64 "\n",
+                    verify_result.input_hash);
+        std::printf("    Output hash: 0x%016" PRIx64 "\n",
+                    verify_result.output_hash);
+    } else {
+        auto extraction_results =
+            task_extract_chunks->get<ExtractChunksOutput>();
+
+        std::size_t successful_chunks = 0;
+        std::size_t total_events = 0;
+
+        for (const auto& result : extraction_results) {
+            if (result.success) {
+                successful_chunks++;
+                total_events += result.events;
+            } else {
+                CLARION_UTILS_LOG_ERROR("Failed to create chunk %d",
+                                         result.chunk_index);
+            }
+        }
+
+        std::printf("  Output: %zu/%zu chunks, %zu events\n", successful_chunks,
+                    extraction_results.size(), total_events);
+
+        if (successful_chunks != extraction_results.size()) {
+            exit_code = 1;
+        }
+    }
+
+    std::printf("==========================================\n");
+
+    if (!temp_index_dir.empty() && fs::exists(temp_index_dir)) {
+        CLARION_UTILS_LOG_INFO("Cleaning up temporary index directory: %s",
+                                temp_index_dir.c_str());
+        fs::remove_all(temp_index_dir);
+    }
+
+    co_return exit_code;
+}
+
+int main(int argc, char** argv) {
+    return cli::cli_main<SplitArgParse>(
+        argc, argv, "clarion_split",
+        "Split ClarIOn traces into equal-sized chunks using explicit pipeline "
+        "with maximum parallelism",
+        [](SplitArgParse& cli) { return run_split(&cli).get(); });
+}

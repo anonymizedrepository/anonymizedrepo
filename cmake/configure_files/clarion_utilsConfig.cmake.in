@@ -1,0 +1,44 @@
+@PACKAGE_INIT@
+
+# clarion_utils unified package config
+# This file provides a unified interface to the clarion_utils library
+
+set(CLARION_UTILS_PREFERRED_TYPE "@CLARION_UTILS_PREFERRED_TYPE@")
+
+# Include both shared and static configs if they exist
+include(${CMAKE_CURRENT_LIST_DIR}/../clarion_utils_shared/clarion_utils_sharedConfig.cmake OPTIONAL)
+include(${CMAKE_CURRENT_LIST_DIR}/../clarion_utils_static/clarion_utils_staticConfig.cmake OPTIONAL)
+
+# Create standard aliases for the specific library types
+# Shared library: clarion_utils_shared::clarion_utils_shared -> clarion_utils::shared
+if(TARGET clarion_utils_shared::clarion_utils_shared)
+  if(NOT TARGET clarion_utils::shared)
+    add_library(clarion_utils::shared ALIAS clarion_utils_shared::clarion_utils_shared)
+  endif()
+endif()
+
+# Static library: clarion_utils_static::clarion_utils_static -> clarion_utils::static
+if(TARGET clarion_utils_static::clarion_utils_static)
+  if(NOT TARGET clarion_utils::static)
+    add_library(clarion_utils::static ALIAS clarion_utils_static::clarion_utils_static)
+  endif()
+endif()
+
+# Create unified aliases that point to the preferred library type
+if(CLARION_UTILS_PREFERRED_TYPE STREQUAL "shared" AND TARGET clarion_utils_shared::clarion_utils_shared)
+  if(NOT TARGET clarion_utils::clarion_utils)
+    add_library(clarion_utils::clarion_utils ALIAS clarion_utils_shared::clarion_utils_shared)
+  endif()
+  if(NOT TARGET clarion_utils)
+    add_library(clarion_utils ALIAS clarion_utils_shared::clarion_utils_shared)
+  endif()
+elseif(CLARION_UTILS_PREFERRED_TYPE STREQUAL "static" AND TARGET clarion_utils_static::clarion_utils_static)
+  if(NOT TARGET clarion_utils::clarion_utils)
+    add_library(clarion_utils::clarion_utils ALIAS clarion_utils_static::clarion_utils_static)
+  endif()
+  if(NOT TARGET clarion_utils)
+    add_library(clarion_utils ALIAS clarion_utils_static::clarion_utils_static)
+  endif()
+endif()
+
+check_required_components(clarion_utils)
